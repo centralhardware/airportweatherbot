@@ -5,7 +5,11 @@ import io.ktor.client.engine.mock.respond
 import io.ktor.http.HttpHeaders
 import io.ktor.http.HttpStatusCode
 import io.ktor.http.headersOf
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.time.Clock
 import java.time.Instant
 import java.time.ZoneId
@@ -139,6 +143,44 @@ class WeatherClientTest {
         client.report("VTBS")
 
         assertEquals(1, requests.size)
+    }
+}
+
+class SlowServiceTest {
+
+    @Test
+    fun oneRequestIsSharedAndOutlivesImpatientCallers() = runBlocking {
+        val release = CompletableDeferred<Unit>()
+        var requests = 0
+        val client = WeatherClient(
+            clock,
+            engine = MockEngine {
+                requests++
+                release.await()
+                respond("""[{"rawOb":"METAR VTBS"}]""", HttpStatusCode.OK, headersOf(HttpHeaders.ContentType, "application/json"))
+            },
+        )
+
+        assertNull(withTimeoutOrNull(300) { client.report("VTBS") })
+        val second = async { client.report("VTBS") }
+        release.complete(Unit)
+
+        withTimeout(10_000) {
+            assertEquals("METAR VTBS", second.await()?.metar)
+            assertEquals("METAR VTBS", client.report("VTBS")?.metar)
+        }
+        assertEquals(1, requests)
+    }
+
+    @Test
+    fun aFailureIsNotRemembered() = runBlocking {
+        var status = HttpStatusCode.ServiceUnavailable
+        val client = client { Reply(status, """[{"rawOb":"METAR VTBS"}]""") }
+
+        assertFailsWith<WeatherUnavailableException> { client.report("VTBS") }
+        status = HttpStatusCode.OK
+
+        assertEquals("METAR VTBS", client.report("VTBS")?.metar)
     }
 }
 

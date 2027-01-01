@@ -16,6 +16,7 @@ import dev.inmo.tgbotapi.extensions.api.send.sendTextMessage
 import dev.inmo.tgbotapi.extensions.api.send.withTypingAction
 import dev.inmo.tgbotapi.extensions.behaviour_builder.filters.CommonMessageFilterExcludeCommand
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onAnyInlineQuery
+import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onChosenInlineResult
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onCommand
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onCommandWithArgs
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onDataCallbackQuery
@@ -28,6 +29,7 @@ import dev.inmo.tgbotapi.types.BotCommand
 import dev.inmo.tgbotapi.types.InlineQueries.InlineQueryResult.InlineQueryResultArticle
 import dev.inmo.tgbotapi.types.InlineQueries.InputMessageContent.InputTextMessageContent
 import dev.inmo.tgbotapi.types.IdChatIdentifier
+import dev.inmo.tgbotapi.types.InlineMessageId
 import dev.inmo.tgbotapi.types.InlineQueryId
 import dev.inmo.tgbotapi.types.MessageId
 import dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup
@@ -42,6 +44,11 @@ import dev.inmo.tgbotapi.utils.RiskFeature
 import dev.inmo.tgbotapi.utils.row
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration.Companion.seconds
+
+/** Telegram drops inline queries that are not answered within about 10 seconds. */
+private val INLINE_PATIENCE = 6.seconds
 
 private fun help(lang: Lang): String = lang.pick(
     """
@@ -73,7 +80,6 @@ private fun keyboard(report: Answer.Report): InlineKeyboardMarkup = inlineKeyboa
         val current = Callback(report.raw, report.kind, report.icao, report.lang)
         val toggle = if (report.raw) report.lang.pick("Decoded", "Расшифровка") else report.lang.pick("Raw", "Исходный")
         dataButton(toggle, current.copy(raw = !report.raw).encode())
-        dataButton(report.lang.pick("Refresh", "Обновить"), current.encode())
     }
 }
 
@@ -106,9 +112,9 @@ private suspend fun TelegramBot.sendAnswer(
     }
 }
 
-private suspend fun TelegramBot.editReport(chat: IdChatIdentifier, message: MessageId, report: LiveReport): EditResult =
+private suspend fun editResult(edit: suspend () -> Unit): EditResult =
     try {
-        editMessageText(chat, message, report.text, parseMode = HTMLParseMode, replyMarkup = keyboard(report.answer))
+        edit()
         EditResult.DONE
     } catch (e: MessageIsNotModifiedException) {
         EditResult.DONE
@@ -124,9 +130,18 @@ suspend fun main() {
 
     longPolling("airportWeatherBot") {
         val updater = AutoUpdater<IdChatIdentifier, MessageId>(service) { chat, message, report ->
-            editReport(chat, message, report)
+            editResult {
+                editMessageText(chat, message, report.text, parseMode = HTMLParseMode, replyMarkup = keyboard(report.answer))
+            }
+        }
+        // Inline messages have no known chat: each one is updated on its own.
+        val inlineUpdater = AutoUpdater<InlineMessageId, InlineMessageId>(service) { _, message, report ->
+            editResult {
+                editMessageText(message, report.text, parseMode = HTMLParseMode, replyMarkup = keyboard(report.answer))
+            }
         }
         launch { updater.run() }
+        launch { inlineUpdater.run() }
 
         setMyCommands(
             BotCommand("metar", "Current weather at an airport: /metar BKK"),
@@ -193,7 +208,23 @@ suspend fun main() {
                     return@guarded
                 }
                 val lang = languageOf(query.from)
-                val answers = ReportKind.entries.map { it to service.answer(code, it, lang) }
+                // The report keeps loading after the timeout, so the next query finds it ready.
+                val answers = withTimeoutOrNull(INLINE_PATIENCE) {
+                    ReportKind.entries.map { it to service.answer(code, it, lang) }
+                }
+                if (answers == null) {
+                    val text = lang.pick(
+                        "The weather service is slow, the report is still loading. Please try again in a few seconds.",
+                        "Сервис погоды отвечает медленно, сводка ещё загружается. Попробуйте через несколько секунд.",
+                    )
+                    val article = InlineQueryResultArticle(
+                        InlineQueryId("wait"),
+                        lang.pick("Still loading, try again", "Ещё загружается, попробуйте снова"),
+                        InputTextMessageContent(text),
+                    )
+                    answer(query, listOf(article), cachedTime = 0, isPersonal = true)
+                    return@guarded
+                }
                 val reports = answers.filter { it.second is Answer.Report }
                 // With nothing to show, a single article explains why.
                 val results = reports.ifEmpty { answers.takeLast(1) }.map { (kind, answer) ->
@@ -205,7 +236,21 @@ suspend fun main() {
                         replyMarkup = answer.markup,
                     )
                 }
-                answer(query, results, cachedTime = 60, isPersonal = true)
+                answer(query, results, cachedTime = if (reports.isEmpty()) 0 else 60, isPersonal = true)
+            }
+        }
+
+        // Comes only when inline feedback is enabled in @BotFather; until then a button press starts the updates.
+        onChosenInlineResult { chosen ->
+            guarded {
+                val message = chosen.inlineMessageId ?: return@guarded
+                val kind = ReportKind.byCode(chosen.resultId.string.substringBefore(':')) ?: return@guarded
+                val code = chosen.resultId.string.substringAfter(':')
+                val report = service.answer(code, kind, languageOf(chosen.from)) as? Answer.Report ?: return@guarded
+                val live = inlineUpdater.prepare(report)
+                inlineUpdater.track(message, message, live)
+                // Shows until when the message is updated.
+                editMessageText(message, live.text, parseMode = HTMLParseMode, replyMarkup = keyboard(report))
             }
         }
 
@@ -237,12 +282,16 @@ suspend fun main() {
                                     replyMarkup = keyboard(answer),
                                 )
                             }
-                            is InlineMessageIdDataCallbackQuery -> editMessageText(
-                                query.inlineMessageId,
-                                answer.text,
-                                parseMode = HTMLParseMode,
-                                replyMarkup = keyboard(answer),
-                            )
+                            is InlineMessageIdDataCallbackQuery -> {
+                                val live = inlineUpdater.prepare(answer)
+                                inlineUpdater.track(query.inlineMessageId, query.inlineMessageId, live)
+                                editMessageText(
+                                    query.inlineMessageId,
+                                    live.text,
+                                    parseMode = HTMLParseMode,
+                                    replyMarkup = keyboard(answer),
+                                )
+                            }
                             else -> note = lang.pick("This message cannot be updated.", "Это сообщение нельзя обновить.")
                         }
                     }

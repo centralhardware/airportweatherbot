@@ -1,5 +1,6 @@
 plugins {
     kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     id("com.google.cloud.tools.jib") version "3.5.6"
 }
 
@@ -7,29 +8,45 @@ group = "me.centralhardware"
 version = "1.0-SNAPSHOT"
 
 repositories {
-    mavenCentral()
-    maven("https://jitpack.io")
+    maven("https://maven.centralhardware.me/public")
 }
 
-val ktgbotapiVersion = "37.1.0"
+val ktorVersion = "3.6.2"
 
 dependencies {
-    implementation("dev.inmo:tgbotapi:$ktgbotapiVersion")
-    implementation("com.github.centralhardware:ktgbotapi-commons:$ktgbotapiVersion")
-    implementation("io.github.mivek:metarParser-services:3.1.7")
-    implementation("io.arrow-kt:arrow-core:2.1.2")
-    implementation("com.google.guava:guava:33.8.0-jre")
-    implementation("io.github.crackthecodeabhi:kreds:0.9.1")
+    implementation("com.github.centralhardware:ktgbotapi-commons:9f24505bc9")
+    implementation("io.github.mivek:metarParser-parsers:3.1.7")
+    implementation("io.ktor:ktor-client-okhttp:$ktorVersion")
+    implementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
+
+    testImplementation(kotlin("test"))
+    testImplementation("io.ktor:ktor-client-mock:$ktorVersion")
+    testImplementation("org.junit.jupiter:junit-jupiter-api:6.1.3")
+    testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
+}
+
+tasks.test {
+    useJUnitPlatform()
+    testLogging {
+        exceptionFormat = org.gradle.api.tasks.testing.logging.TestExceptionFormat.FULL
+    }
+}
+
+kotlin {
+    jvmToolchain(27)
 }
 
 jib {
     from {
-        image = System.getenv("JIB_FROM_IMAGE") ?: "eclipse-temurin:24-jre"
+        image = System.getenv("JIB_FROM_IMAGE") ?: "eclipse-temurin:27-jre"
     }
     to {
     }
     container {
-        mainClass = "MainKt"
+        mainClass = "me.centralhardware.airportweatherbot.MainKt"
+        // /health, served by ktgbotapi-commons
+        ports = listOf("8081")
         jvmFlags = listOf("-XX:+UseContainerSupport", "-XX:MaxRAMPercentage=75.0")
         creationTime = "USE_CURRENT_TIMESTAMP"
         labels = mapOf(
@@ -41,12 +58,4 @@ jib {
         )
         user = "10001"
     }
-}
-
-tasks.test {
-    useJUnitPlatform()
-}
-
-kotlin {
-    jvmToolchain(24)
 }

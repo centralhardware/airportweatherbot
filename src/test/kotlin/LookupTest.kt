@@ -1,5 +1,10 @@
 package me.centralhardware.airportweatherbot
 
+import io.ktor.client.engine.mock.MockEngine
+import io.ktor.client.engine.mock.respond
+import io.ktor.http.HttpHeaders
+import io.ktor.http.HttpStatusCode
+import io.ktor.http.headersOf
 import kotlinx.coroutines.runBlocking
 import java.time.Clock
 import java.time.Instant
@@ -15,13 +20,22 @@ import kotlin.test.assertNull
 private val airports = Airports.load()
 private val clock = Clock.fixed(Instant.parse("2027-01-01T15:40:00Z"), ZoneOffset.UTC)
 
-private val NO_DATA = HttpReply(204, "")
+private data class Reply(val status: HttpStatusCode, val body: String)
 
-private fun client(requests: MutableList<String> = mutableListOf(), reply: (String) -> HttpReply) =
-    WeatherClient(clock) { url ->
-        requests += url
-        reply(url)
-    }
+private val NO_DATA = Reply(HttpStatusCode.NoContent, "")
+
+private fun ok(body: String) = Reply(HttpStatusCode.OK, body)
+
+private fun client(requests: MutableList<String> = mutableListOf(), reply: (String) -> Reply) =
+    WeatherClient(
+        clock,
+        engine = MockEngine { request ->
+            val url = request.url.toString()
+            requests += url
+            val answer = reply(url)
+            respond(answer.body, answer.status, headersOf(HttpHeaders.ContentType, "application/json"))
+        },
+    )
 
 class AirportsTest {
 
@@ -64,12 +78,10 @@ class ReportTimeTest {
 
 class WeatherClientTest {
 
-    private fun ok(body: String) = HttpReply(200, body)
-
     @Test
     fun readsObservationAndForecast() = runBlocking {
         val report = client {
-            ok("""[{"rawOb":"METAR VTBS","rawTaf":"TAF VTBS","fltCat":"VFR","obsTime":1798817400,"name":"Bangkok"}]""")
+            ok("""[{"rawOb":"METAR VTBS","rawTaf":"TAF VTBS","fltCat":"VFR","obsTime":1798817400,"name":"Bangkok","wdir":"VRB"}]""")
         }.report("VTBS")
 
         assertEquals(
@@ -102,7 +114,7 @@ class WeatherClientTest {
 
     @Test
     fun serviceFailures(): Unit = runBlocking {
-        assertFailsWith<WeatherUnavailableException> { client { HttpReply(500, "") }.report("VTBS") }
+        assertFailsWith<WeatherUnavailableException> { client { Reply(HttpStatusCode.InternalServerError, "") }.report("VTBS") }
         assertFailsWith<WeatherUnavailableException> { client { ok("<html>") }.report("VTBS") }
         assertFailsWith<WeatherUnavailableException> { client { throw java.io.IOException("timeout") }.report("VTBS") }
     }
@@ -121,9 +133,9 @@ class WeatherClientTest {
 
 class BotServiceTest {
 
-    private fun service(reply: HttpReply) = BotService(airports, client { reply }, Formatter(clock))
+    private fun service(reply: Reply) = BotService(airports, client { reply }, Formatter(clock))
 
-    private val report = HttpReply(200, """[{"rawOb":"METAR VTBS 011530Z 00000KT CAVOK 25/20 Q1010"}]""")
+    private val report = ok("""[{"rawOb":"METAR VTBS 011530Z 00000KT CAVOK 25/20 Q1010"}]""")
 
     @Test
     fun callbackDataRoundTrip() {
@@ -150,7 +162,7 @@ class BotServiceTest {
         assertContains(service(NO_DATA).answer("ZZZZ", ReportKind.FULL).text, "Unknown airport code ZZZZ")
         assertContains(service(NO_DATA).answer("BKK", ReportKind.FULL).text, "No weather report is available")
         assertContains(service(report).answer("BKK", ReportKind.TAF).text, "No forecast (TAF)")
-        assertContains(service(HttpReply(503, "")).answer("BKK", ReportKind.FULL).text, "unavailable")
+        assertContains(service(Reply(HttpStatusCode.ServiceUnavailable, "")).answer("BKK", ReportKind.FULL).text, "unavailable")
         assertIs<Answer.Report>(service(report).answer("BKK", ReportKind.FULL))
     }
 }

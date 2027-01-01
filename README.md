@@ -53,4 +53,4 @@ The image is built with Jib and pushed to `ghcr.io/centralhardware/airportweathe
 
 ## License
 
-MIT, see [LICENSE](LICENSE).
+AGPL-3.0, see [LICENSE](LICENSE). The bundled airport list stays under its MIT license.

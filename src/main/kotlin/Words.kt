@@ -14,7 +14,7 @@ import io.github.mivek.model.Wind
 import java.util.Locale
 import kotlin.math.roundToInt
 
-private const val KM_PER_MILE = 1.609344
+private const val METRES_PER_MILE = 1609.344
 private const val KMH_PER_KNOT = 1.852
 
 /** 4.0 -> "4", 1.25 -> "1.3". */
@@ -92,7 +92,7 @@ private fun statuteMiles(value: String): VisibilityWords? {
             part.toDoubleOrNull() ?: return null
         }
     }
-    return VisibilityWords("$qualifier${distance(miles * KM_PER_MILE)} ($qualifier$number SM)", true)
+    return VisibilityWords("$qualifier${distance(miles * METRES_PER_MILE)} ($qualifier$number SM)", true)
 }
 
 private fun compass(direction: String?): String = when (direction?.uppercase()) {

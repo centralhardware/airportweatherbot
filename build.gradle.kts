@@ -1,5 +1,6 @@
 plugins {
     kotlin("jvm") version "2.5.0"
+    kotlin("plugin.serialization") version "2.5.0"
     id("com.google.cloud.tools.jib") version "3.5.6"
 }
 
@@ -10,12 +11,17 @@ repositories {
     maven("https://maven.centralhardware.me/public")
 }
 
+val ktorVersion = "3.6.2"
+
 dependencies {
     implementation("com.github.centralhardware:ktgbotapi-commons:9f24505bc9")
     implementation("io.github.mivek:metarParser-parsers:3.1.7")
-    implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.11.0")
+    implementation("io.ktor:ktor-client-okhttp:$ktorVersion")
+    implementation("io.ktor:ktor-client-content-negotiation:$ktorVersion")
+    implementation("io.ktor:ktor-serialization-kotlinx-json:$ktorVersion")
 
     testImplementation(kotlin("test"))
+    testImplementation("io.ktor:ktor-client-mock:$ktorVersion")
     testImplementation("org.junit.jupiter:junit-jupiter-api:6.1.3")
     testRuntimeOnly("org.junit.jupiter:junit-jupiter-engine:6.1.3")
 }

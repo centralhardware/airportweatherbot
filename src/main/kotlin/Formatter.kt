@@ -178,7 +178,7 @@ class Formatter(private val clock: Clock = Clock.systemUTC()) {
             val word = when (time.type) {
                 TimeIndicator.FM -> "from"
                 TimeIndicator.TL -> "until"
-                TimeIndicator.AT -> "at"
+                TimeIndicator.AT, null -> "at"
             }
             label.append(" $word ${TIME.format(moment.atZone(zone ?: ZoneOffset.UTC))}")
         }

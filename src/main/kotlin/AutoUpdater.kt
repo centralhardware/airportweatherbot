@@ -16,7 +16,7 @@ data class LiveReport(val answer: Answer.Report, val until: Instant, val text: S
 
 /**
  * Edits sent reports when a newer METAR or TAF comes out. Only the latest message per chat, airport and kind of report
- * is updated. Kept in memory: after a restart a message is picked up again once one of its buttons is pressed.
+ * is updated. Kept in memory: after a restart a message is picked up again once its button is pressed.
  */
 class AutoUpdater<C : Any, M : Any>(
     private val service: BotService,

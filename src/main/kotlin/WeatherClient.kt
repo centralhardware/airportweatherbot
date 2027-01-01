@@ -14,6 +14,11 @@ import io.ktor.client.statement.bodyAsText
 import io.ktor.http.HttpStatusCode
 import io.ktor.serialization.kotlinx.json.json
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import java.time.Clock
@@ -63,20 +68,37 @@ class WeatherClient(
         install(ContentNegotiation) { json(Json { ignoreUnknownKeys = true }) }
         install(HttpTimeout) {
             connectTimeoutMillis = 5_000
-            requestTimeoutMillis = 10_000
+            // Reports that the service has not cached itself can take well over 10 seconds.
+            requestTimeoutMillis = 30_000
         }
         install(UserAgent) { agent = "airport-weather-bot/1.0" }
     }
     private val cache = ConcurrentHashMap<String, Pair<Instant, WeatherReport?>>()
+    private val loading = ConcurrentHashMap<String, Deferred<WeatherReport?>>()
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
-    /** Null when the service has neither a METAR nor a TAF for [icao]. */
+    /**
+     * Null when the service has neither a METAR nor a TAF for [icao]. Simultaneous callers share one request, and it
+     * goes on when a caller stops waiting, so that the next one finds the report in the cache.
+     */
     suspend fun report(icao: String): WeatherReport? {
         val now = clock.instant()
         cache[icao]?.let { (at, report) -> if (Duration.between(at, now) < ttl) return report }
-        val report = load(icao)
+        return loading.computeIfAbsent(icao) {
+            scope.async {
+                try {
+                    load(icao).also { remember(icao, it) }
+                } finally {
+                    loading.remove(icao)
+                }
+            }
+        }.await()
+    }
+
+    private fun remember(icao: String, report: WeatherReport?) {
+        val now = clock.instant()
         cache.values.removeIf { (at, _) -> Duration.between(at, now) >= ttl }
         cache[icao] = now to report
-        return report
     }
 
     private suspend fun load(icao: String): WeatherReport? {

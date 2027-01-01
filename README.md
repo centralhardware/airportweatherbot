@@ -16,11 +16,14 @@ Send the bot a 3-letter IATA or 4-letter ICAO airport code in a private chat to 
 
 Inline mode works in any chat: `@AirportWeatherBot <code>` offers the observation, the forecast or both.
 
-The buttons under a report switch between the decoded and the raw text, and refresh it.
+The button under a report switches between the decoded and the raw text.
 
 Sent reports update themselves for 24 hours when a newer METAR or TAF is published (checked every 5 minutes). Only the
-latest message per chat, airport and kind of report is updated, and messages sent through inline mode are not. The list is
-kept in memory: after a restart, pressing a button under a message resumes its updates.
+latest message per chat, airport and kind of report is updated; messages sent through inline mode are updated one by one.
+The list is kept in memory: after a restart, or after the 24 hours, pressing the button under a message resumes its updates.
+
+Inline mode needs `/setinline` in @BotFather. Updating inline messages also needs `/setinlinefeedback` set to 100%;
+without it, their updates start with the first button press.
 
 The bot answers in Russian to users whose Telegram language is Russian, and in English to everyone else.
 

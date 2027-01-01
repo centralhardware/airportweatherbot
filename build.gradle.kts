@@ -34,12 +34,12 @@ tasks.test {
 }
 
 kotlin {
-    jvmToolchain(24)
+    jvmToolchain(27)
 }
 
 jib {
     from {
-        image = System.getenv("JIB_FROM_IMAGE") ?: "eclipse-temurin:24-jre"
+        image = System.getenv("JIB_FROM_IMAGE") ?: "eclipse-temurin:27-jre"
     }
     to {
     }

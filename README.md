@@ -18,12 +18,14 @@ Inline mode works in any chat: `@AirportWeatherBot <code>` offers the observatio
 
 The buttons under a report switch between the decoded and the raw text, and refresh it.
 
+The bot answers in Russian to users whose Telegram language is Russian, and in English to everyone else.
+
 Times are shown in the airport's local time. Airports missing from the bundled list are still looked up by ICAO code,
 with times in UTC.
 
 ## Running
 
-Requires JDK 24.
+Requires JDK 27.
 
 ```
 ./gradlew build

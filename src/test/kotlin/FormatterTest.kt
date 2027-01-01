@@ -22,14 +22,14 @@ private fun forecast(code: String, raw: String, now: String = "2027-01-01T15:40:
     formatter(now).forecast(station(code), WeatherReport(taf = raw))
 
 /** The decoded view as the bot sends it. */
-private fun full(code: String, report: WeatherReport, now: String): String {
+private fun full(code: String, report: WeatherReport, now: String, lang: Lang = Lang.EN): String {
     val formatter = formatter(now)
     val station = station(code)
     return joinWithinLimit(
         listOf(formatter.title(station, report, withCategory = true)) +
-            formatter.observation(station, report) +
+            formatter.observation(station, report, lang) +
             "" +
-            formatter.forecast(station, report)
+            formatter.forecast(station, report, lang)
     )
 }
 
@@ -64,6 +64,50 @@ class FormatterTest {
         """.trimIndent()
 
         assertEquals(expected, full("BKK", report, "2027-01-01T15:40:00Z"))
+    }
+
+    @Test
+    fun bangkokInRussian() {
+        val report = WeatherReport(
+            metar = "METAR VTBS 011530Z VRB02KT CAVOK 28/22 Q1014 NOSIG",
+            taf = "TAF VTBS 011100Z 0112/0218 24005KT 9999 FEW040 BECMG 0118/0120 35005KT " +
+                "BECMG 0122/0124 00000KT 4000 BR BECMG 0202/0204 03005KT 9999 NSW BECMG 0212/0214 24005KT",
+            category = "VFR",
+            observedAt = Instant.parse("2027-01-01T15:30:00Z"),
+        )
+
+        val expected = """
+            🟢 <b>Bangkok Suvarnabhumi</b> · VTBS / BKK
+            22:30 местное (15:30 UTC) · VFR
+
+            🌡 28 °C, точка росы 22 °C
+            💨 Переменный, 2 уз (1 м/с)
+            👁 10 км и более, нет значимой облачности (CAVOK)
+            🧭 1014 гПа (761 мм рт. ст.)
+            ➡️ Без существенных изменений в ближайшие 2 ч
+
+            <b>Прогноз</b> (местное время)
+            С пт 19:00: 240° 5 уз, 10 км и более, незначительная облачность на 4000 фт
+            Сб 01–03, постепенно: 350° 5 уз
+            Сб 05–07, постепенно: штиль, видимость 4 км, дымка
+            Сб 09–11, постепенно: 030° 5 уз, 10 км и более
+            Сб 19–21, постепенно: 240° 5 уз
+        """.trimIndent()
+
+        assertEquals(expected, full("BKK", report, "2027-01-01T15:40:00Z", Lang.RU))
+    }
+
+    @Test
+    fun russianWeatherAgreesInGender() {
+        val raw = "METAR LFPG 011530Z 9999 -RA +DZ +SHSN -FZDZ +TSRA BLSN VCFG"
+        val station = station("LFPG")
+        val lines = formatter("2027-01-01T15:40:00Z").observation(station, WeatherReport(metar = raw), Lang.RU)
+
+        assertContains(
+            lines,
+            "🌦 Слабый дождь, сильная морось, сильный ливневой снег, слабая переохлаждённая морось, " +
+                "гроза, сильный дождь, низовая метель, туман в окрестностях",
+        )
     }
 
     @Test

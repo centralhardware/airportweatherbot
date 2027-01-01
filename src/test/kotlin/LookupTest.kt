@@ -62,6 +62,17 @@ class AirportsTest {
     }
 }
 
+class LangTest {
+
+    @Test
+    fun followsTheTelegramLanguage() {
+        assertEquals(Lang.RU, Lang.of("ru"))
+        assertEquals(Lang.RU, Lang.of("ru-RU"))
+        assertEquals(Lang.EN, Lang.of("de"))
+        assertEquals(Lang.EN, Lang.of(null))
+    }
+}
+
 class ReportTimeTest {
 
     private fun resolve(day: Int, hour: Int, reference: String) =
@@ -139,16 +150,16 @@ class BotServiceTest {
 
     @Test
     fun callbackDataRoundTrip() {
-        val callback = Callback(raw = true, ReportKind.FULL, "VTBS")
+        val callback = Callback(raw = true, ReportKind.FULL, "VTBS", Lang.RU)
 
-        assertEquals("raw:f:VTBS", callback.encode())
+        assertEquals("raw:f:VTBS:ru", callback.encode())
         assertEquals(callback, Callback.decode(callback.encode()))
         assertNull(Callback.decode("3f1c2a9e-old-button"))
     }
 
     @Test
     fun rawView() = runBlocking {
-        val answer = service(report).answer("bkk", ReportKind.METAR, raw = true)
+        val answer = service(report).answer("bkk", ReportKind.METAR, Lang.EN, raw = true)
 
         assertEquals(
             "<b>Bangkok Suvarnabhumi</b> · VTBS / BKK\n<pre>METAR VTBS 011530Z 00000KT CAVOK 25/20 Q1010</pre>",
@@ -158,11 +169,11 @@ class BotServiceTest {
 
     @Test
     fun problemsAreExplained(): Unit = runBlocking {
-        assertContains(service(report).answer("123", ReportKind.FULL).text, "Unknown airport code")
-        assertContains(service(NO_DATA).answer("ZZZZ", ReportKind.FULL).text, "Unknown airport code ZZZZ")
-        assertContains(service(NO_DATA).answer("BKK", ReportKind.FULL).text, "No weather report is available")
-        assertContains(service(report).answer("BKK", ReportKind.TAF).text, "No forecast (TAF)")
-        assertContains(service(Reply(HttpStatusCode.ServiceUnavailable, "")).answer("BKK", ReportKind.FULL).text, "unavailable")
-        assertIs<Answer.Report>(service(report).answer("BKK", ReportKind.FULL))
+        assertContains(service(report).answer("123", ReportKind.FULL, Lang.EN).text, "Unknown airport code")
+        assertContains(service(NO_DATA).answer("ZZZZ", ReportKind.FULL, Lang.EN).text, "Unknown airport code ZZZZ")
+        assertContains(service(NO_DATA).answer("BKK", ReportKind.FULL, Lang.EN).text, "No weather report is available")
+        assertContains(service(report).answer("BKK", ReportKind.TAF, Lang.EN).text, "No forecast (TAF)")
+        assertContains(service(Reply(HttpStatusCode.ServiceUnavailable, "")).answer("BKK", ReportKind.FULL, Lang.EN).text, "unavailable")
+        assertIs<Answer.Report>(service(report).answer("BKK", ReportKind.FULL, Lang.EN))
     }
 }

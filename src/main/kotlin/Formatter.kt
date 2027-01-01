@@ -5,6 +5,7 @@ import dev.inmo.kslog.common.warning
 import io.github.mivek.command.metar.AltimeterMecuryCommand
 import io.github.mivek.command.metar.MetarCommandSupplier
 import io.github.mivek.enums.Flag
+import io.github.mivek.enums.LengthUnit
 import io.github.mivek.enums.RunwayInfoIndicator
 import io.github.mivek.enums.RunwayInfoTrend
 import io.github.mivek.enums.TimeIndicator
@@ -28,10 +29,11 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 private const val HPA_PER_INCH = 33.8639
+private const val MMHG_PER_HPA = 0.750062
 private const val MESSAGE_LIMIT = 4096
 private val STALE_AFTER: Duration = Duration.ofHours(2)
-private val TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.ENGLISH)
-private val DAY = DateTimeFormatter.ofPattern("EEE", Locale.ENGLISH)
+private val TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
+
 
 fun escapeHtml(text: String): String = text.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
 
@@ -48,6 +50,8 @@ fun joinWithinLimit(lines: List<String>): String {
 }
 
 private fun String.capitalised(): String = replaceFirstChar { it.uppercase() }
+
+private fun dayName(time: ZonedDateTime, lang: Lang): String = DateTimeFormatter.ofPattern("EEE", lang.locale).format(time)
 
 /** Turns raw METAR and TAF texts into Telegram HTML lines. */
 class Formatter(private val clock: Clock = Clock.systemUTC()) {
@@ -69,27 +73,35 @@ class Formatter(private val clock: Clock = Clock.systemUTC()) {
         return if (name == null) "$dot<b>${escapeHtml(codes)}</b>" else "$dot<b>${escapeHtml(name)}</b> · $codes"
     }
 
-    fun observation(station: Station, report: WeatherReport): List<String> {
-        val raw = report.metar ?: return listOf("No current observation (METAR) for this airport.")
-        return decode(raw) { observationLines(metarParser.parse(raw), station.airport?.zone, report) }
+    fun observation(station: Station, report: WeatherReport, lang: Lang = Lang.EN): List<String> {
+        val raw = report.metar ?: return listOf(
+            lang.pick("No current observation (METAR) for this airport.", "Для этого аэропорта нет свежей сводки (METAR).")
+        )
+        return decode(raw, lang) { observationLines(metarParser.parse(raw), station.airport?.zone, report, lang) }
     }
 
-    fun forecast(station: Station, report: WeatherReport): List<String> {
-        val raw = report.taf ?: return listOf("No forecast (TAF) is issued for this airport.")
+    fun forecast(station: Station, report: WeatherReport, lang: Lang = Lang.EN): List<String> {
+        val raw = report.taf ?: return listOf(
+            lang.pick("No forecast (TAF) is issued for this airport.", "Прогноз (TAF) для этого аэропорта не выпускается.")
+        )
         val text = if (raw.startsWith("TAF")) raw else "TAF $raw"
-        return decode(raw) { forecastLines(tafParser.parse(text), station.airport?.zone) }
+        return decode(raw, lang) { forecastLines(tafParser.parse(text), station.airport?.zone, lang) }
     }
 
     /** The library rejects or crashes on some valid-looking reports: show those as they are. */
-    private fun decode(raw: String, lines: () -> List<String>): List<String> =
+    private fun decode(raw: String, lang: Lang, lines: () -> List<String>): List<String> =
         try {
             lines()
         } catch (e: Exception) {
             KSLog.warning("cannot decode report: $raw", e)
-            listOf("Could not decode this report, here it is as published:", "<code>${escapeHtml(raw.take(3000))}</code>")
+            val note = lang.pick(
+                "Could not decode this report, here it is as published:",
+                "Не удалось расшифровать сводку, вот она как есть:",
+            )
+            listOf(note, "<code>${escapeHtml(raw.take(3000))}</code>")
         }
 
-    private fun observationLines(metar: Metar, zone: ZoneId?, report: WeatherReport): List<String> {
+    private fun observationLines(metar: Metar, zone: ZoneId?, report: WeatherReport, lang: Lang): List<String> {
         val now = clock.instant()
         val time = checkNotNull(metar.time) { "no observation time" }
         val observed = checkNotNull(resolveReportTime(metar.day, time.hour, time.minute, report.observedAt ?: now)) {
@@ -98,102 +110,122 @@ class Formatter(private val clock: Clock = Clock.systemUTC()) {
 
         val utc = TIME.format(observed.atOffset(ZoneOffset.UTC))
         val header = mutableListOf(
-            if (zone == null) "$utc UTC" else "${TIME.format(observed.atZone(zone))} local ($utc UTC)"
+            if (zone == null) "$utc UTC"
+            else "${TIME.format(observed.atZone(zone))} ${lang.pick("local", "местное")} ($utc UTC)"
         )
         report.category?.let { header += it }
-        if (Flag.AUTO in metar.flags) header += "automatic"
-        if (Flag.COR in metar.flags) header += "corrected"
+        if (Flag.AUTO in metar.flags) header += lang.pick("automatic", "автоматическая сводка")
+        if (Flag.COR in metar.flags) header += lang.pick("corrected", "исправленная")
         val age = Duration.between(observed, now)
-        if (age > STALE_AFTER) header += "⚠️ old report, ${age.toHours()} h ago"
+        if (age > STALE_AFTER) {
+            header += lang.pick("⚠️ old report, ${age.toHours()} h ago", "⚠️ устаревшая сводка, ${age.toHours()} ч назад")
+        }
 
         val lines = mutableListOf(header.joinToString(" · "), "")
         if (Flag.NIL in metar.flags) {
-            return lines + "The station sent no data in its latest report."
+            return lines + lang.pick("The station sent no data in its latest report.", "В последней сводке станции нет данных.")
         }
 
         val temperature: Int? = metar.temperature
         val dewPoint: Int? = metar.dewPoint
-        val degrees = listOfNotNull(temperature?.let { "$it °C" }, dewPoint?.let { "dew point $it °C" })
+        val degrees = listOfNotNull(
+            temperature?.let { "$it °C" },
+            dewPoint?.let { "${lang.pick("dew point", "точка росы")} $it °C" },
+        )
         if (degrees.isNotEmpty()) lines += "🌡 ${degrees.joinToString(", ").capitalised()}"
 
-        metar.wind?.let { lines += "💨 ${windWords(it, withKmh = true).capitalised()}" }
+        metar.wind?.let { lines += "💨 ${windWords(it, detailed = true, lang).capitalised()}" }
 
-        val sky = skyWords(metar)
+        val sky = skyWords(metar, lang)
         sky.visibility?.let { lines += "👁 ${it.text.capitalised()}" }
         sky.weather?.let { lines += "🌦 ${it.capitalised()}" }
         sky.clouds?.let { lines += "☁️ ${it.capitalised()}" }
-        metar.runways.mapNotNull(::runwayWords).forEach { lines += "🛬 $it" }
+        metar.runways.mapNotNull { runwayWords(it, lang) }.forEach { lines += "🛬 $it" }
         sky.windShear?.let { lines += "⚠️ ${it.capitalised()}" }
 
-        pressureWords(metar)?.let { lines += "🧭 $it" }
+        pressureWords(metar, lang)?.let { lines += "🧭 $it" }
 
-        if (metar.isNosig) lines += "➡️ No significant change expected in the next 2 h"
-        metar.trends.forEach { trend -> trendLine(trend, observed, zone)?.let { lines += it } }
+        if (metar.isNosig) {
+            lines += "➡️ " + lang.pick(
+                "No significant change expected in the next 2 h",
+                "Без существенных изменений в ближайшие 2 ч",
+            )
+        }
+        metar.trends.forEach { trend -> trendLine(trend, observed, zone, lang)?.let { lines += it } }
         return lines
     }
 
     /** The library converts inches of mercury to whole hPa, so the original value is read from the group itself. */
-    private fun pressureWords(metar: Metar): String? {
+    private fun pressureWords(metar: Metar, lang: Lang): String? {
         val inches = metar.message.split(' ')
             .takeWhile { it != "RMK" && it != "TEMPO" && it != "BECMG" }
             .firstOrNull { metarGroups.get(it) is AltimeterMecuryCommand }
             ?.drop(1)?.toIntOrNull()
             ?.let { it / 100.0 }
-        if (inches != null) {
-            return "${(inches * HPA_PER_INCH).roundToInt()} hPa (${String.format(Locale.ROOT, "%.2f", inches)} inHg)"
-        }
-        val hectopascals: Int? = metar.altimeter
-        return hectopascals?.let { "$it hPa" }
+        val reported: Int? = metar.altimeter
+        val hectopascals = inches?.let { (it * HPA_PER_INCH).roundToInt() } ?: reported ?: return null
+        val unit = lang.pick("hPa", "гПа")
+        val extras = listOfNotNull(
+            if (lang == Lang.RU) "${(hectopascals * MMHG_PER_HPA).roundToInt()} мм рт. ст." else null,
+            inches?.let { "${String.format(Locale.ROOT, "%.2f", it)} inHg" },
+        )
+        return "$hectopascals $unit" + if (extras.isEmpty()) "" else " (${extras.joinToString(", ")})"
     }
 
-    private fun runwayWords(runway: RunwayInfo): String? {
+    private fun runwayWords(runway: RunwayInfo, lang: Lang): String? {
+        val name = "${lang.pick("Runway", "ВПП")} ${runway.name}"
         val minimum: Int? = runway.minRange
         if (minimum == null) {
-            return runway.depositType?.let { "Runway ${runway.name}: ${it.toString(Locale.ENGLISH)}" }
+            return runway.depositType?.let { "$name: ${it.toString(lang.locale)}" }
         }
-        val unit = runway.unit?.toString()?.lowercase() ?: "m"
+        val unit = if (runway.unit == LengthUnit.FEET) lang.pick("ft", "фт") else lang.pick("m", "м")
         val qualifier = when (runway.indicator) {
-            RunwayInfoIndicator.LESS_THAN -> "less than "
-            RunwayInfoIndicator.MORE_THAN -> "more than "
+            RunwayInfoIndicator.LESS_THAN -> lang.pick("less than ", "менее ")
+            RunwayInfoIndicator.MORE_THAN -> lang.pick("more than ", "более ")
             null -> ""
         }
         val maximum: Int? = runway.maxRange
         val range = if (maximum == null) "$qualifier$minimum $unit" else "$minimum–$maximum $unit"
         val tendency = when (runway.trend) {
-            RunwayInfoTrend.UPRISING -> ", rising"
-            RunwayInfoTrend.DECREASING -> ", falling"
-            RunwayInfoTrend.NO_SIGNIFICANT_CHANGE -> ", steady"
+            RunwayInfoTrend.UPRISING -> lang.pick(", rising", ", растёт")
+            RunwayInfoTrend.DECREASING -> lang.pick(", falling", ", падает")
+            RunwayInfoTrend.NO_SIGNIFICANT_CHANGE -> lang.pick(", steady", ", без изменений")
             null -> ""
         }
-        return "Runway ${runway.name}: visual range $range$tendency"
+        return "$name: ${lang.pick("visual range", "дальность видимости")} $range$tendency"
     }
 
-    private fun trendLine(trend: MetarTrend, observed: Instant, zone: ZoneId?): String? {
-        val description = conditionWords(trend)
+    private fun trendLine(trend: MetarTrend, observed: Instant, zone: ZoneId?, lang: Lang): String? {
+        val description = conditionWords(trend, lang)
         if (description.isEmpty()) return null
-        val label = StringBuilder(if (trend.type == WeatherChangeType.TEMPO) "Temporarily" else "Becoming")
+        val label = StringBuilder(
+            if (trend.type == WeatherChangeType.TEMPO) lang.pick("Temporarily", "Временами")
+            else lang.pick("Becoming", "Изменение")
+        )
         for (time in trend.times) {
             var moment = observed.atOffset(ZoneOffset.UTC).toLocalDate().atTime(time.time).toInstant(ZoneOffset.UTC)
             if (moment < observed) moment = moment.plus(Duration.ofDays(1))
             val word = when (time.type) {
-                TimeIndicator.FM -> "from"
-                TimeIndicator.TL -> "until"
-                TimeIndicator.AT, null -> "at"
+                TimeIndicator.FM -> lang.pick("from", "с")
+                TimeIndicator.TL -> lang.pick("until", "до")
+                TimeIndicator.AT, null -> lang.pick("at", "в")
             }
             label.append(" $word ${TIME.format(moment.atZone(zone ?: ZoneOffset.UTC))}")
         }
         return "➡️ $label: $description"
     }
 
-    private fun forecastLines(taf: TAF, zone: ZoneId?): List<String> {
+    private fun forecastLines(taf: TAF, zone: ZoneId?, lang: Lang): List<String> {
         val now = clock.instant()
         val shown = zone ?: ZoneOffset.UTC
-        val notes = mutableListOf(if (zone == null) "UTC" else "local time")
-        if (Flag.AMD in taf.flags) notes += "amended"
-        if (Flag.COR in taf.flags) notes += "corrected"
-        val lines = mutableListOf("<b>Forecast</b> (${notes.joinToString(", ")})")
-        if (Flag.CNL in taf.flags) return lines + "The forecast has been cancelled."
-        if (Flag.NIL in taf.flags) return lines + "No forecast data in the latest report."
+        val notes = mutableListOf(if (zone == null) "UTC" else lang.pick("local time", "местное время"))
+        if (Flag.AMD in taf.flags) notes += lang.pick("amended", "изменён")
+        if (Flag.COR in taf.flags) notes += lang.pick("corrected", "исправлен")
+        val lines = mutableListOf("<b>${lang.pick("Forecast", "Прогноз")}</b> (${notes.joinToString(", ")})")
+        if (Flag.CNL in taf.flags) return lines + lang.pick("The forecast has been cancelled.", "Прогноз отменён.")
+        if (Flag.NIL in taf.flags) {
+            return lines + lang.pick("No forecast data in the latest report.", "В последнем прогнозе нет данных.")
+        }
 
         val issued = taf.time?.let { resolveReportTime(taf.day, it.hour, it.minute, now) } ?: now
         val validity = taf.validity
@@ -202,43 +234,53 @@ class Formatter(private val clock: Clock = Clock.systemUTC()) {
         fun at(day: Int, hour: Int, minute: Int = 0): Instant =
             checkNotNull(resolveReportTime(day, hour, minute, start)) { "impossible day $day" }
 
-        val base = conditionWords(taf)
-        if (base.isNotEmpty()) lines += "From ${moment(start.atZone(shown))}: $base"
+        fun since(time: Instant, description: String): String =
+            "${lang.pick("From", "С")} ${moment(time.atZone(shown), lang)}: $description"
+
+        val base = conditionWords(taf, lang)
+        if (base.isNotEmpty()) lines += since(start, base)
 
         val periods = mutableListOf<Pair<Instant, String>>()
         fun add(trend: TafTrend, label: String) {
             val period = checkNotNull(trend.validity) { "period without a time" }
             val begin = at(period.startDay, period.startHour)
             val end = at(period.endDay, period.endHour)
-            periods += begin to "${range(begin.atZone(shown), end.atZone(shown))}, $label: ${conditionWords(trend)}"
+            val span = range(begin.atZone(shown), end.atZone(shown), lang).capitalised()
+            periods += begin to "$span, $label: ${conditionWords(trend, lang)}"
         }
 
-        fun chance(trend: TafTrend): String? = (trend as? TafProbTrend)?.probability?.let { "$it% chance" }
+        fun chance(trend: TafTrend): String? =
+            (trend as? TafProbTrend)?.probability?.let { lang.pick("$it% chance", "вероятность $it%") }
 
-        taf.getBECMGs().forEach { add(it, "becoming") }
-        taf.getTempos().forEach { add(it, chance(it)?.let { c -> "$c, temporarily" } ?: "temporarily") }
-        taf.getProbs().forEach { add(it, chance(it) ?: "possibly") }
-        taf.getInters().forEach { add(it, "intermittently") }
+        val temporarily = lang.pick("temporarily", "временами")
+        taf.getBECMGs().forEach { add(it, lang.pick("becoming", "постепенно")) }
+        taf.getTempos().forEach { add(it, chance(it)?.let { c -> "$c, $temporarily" } ?: temporarily) }
+        taf.getProbs().forEach { add(it, chance(it) ?: lang.pick("possibly", "возможно")) }
+        taf.getInters().forEach { add(it, lang.pick("intermittently", "периодически")) }
         taf.getFMs().forEach {
             val begin = at(it.validity.startDay, it.validity.startHour, it.validity.startMinutes)
-            periods += begin to "From ${moment(begin.atZone(shown))}: ${conditionWords(it)}"
+            periods += begin to since(begin, conditionWords(it, lang))
         }
         periods.sortedBy { it.first }.forEach { lines += it.second }
 
+        fun extreme(name: String, temperature: Int, day: Int, hour: Int): String =
+            "$name $temperature °C ${moment(at(day, hour).atZone(shown), lang)}"
+
         val temperatures = listOfNotNull(
-            taf.maxTemperature?.let { "max ${it.temperature} °C ${moment(at(it.day, it.hour).atZone(shown))}" },
-            taf.minTemperature?.let { "min ${it.temperature} °C ${moment(at(it.day, it.hour).atZone(shown))}" },
+            taf.maxTemperature?.let { extreme(lang.pick("max", "макс."), it.temperature, it.day, it.hour) },
+            taf.minTemperature?.let { extreme(lang.pick("min", "мин."), it.temperature, it.day, it.hour) },
         )
         if (temperatures.isNotEmpty()) lines += "🌡 ${temperatures.joinToString(", ").capitalised()}"
         return lines
     }
 
-    private fun moment(time: ZonedDateTime): String = "${DAY.format(time)} ${TIME.format(time)}"
+    private fun moment(time: ZonedDateTime, lang: Lang): String = "${dayName(time, lang)} ${TIME.format(time)}"
 
-    private fun range(from: ZonedDateTime, to: ZonedDateTime): String {
+    private fun range(from: ZonedDateTime, to: ZonedDateTime, lang: Lang): String {
         val wholeHours = from.minute == 0 && to.minute == 0
         fun clockTime(time: ZonedDateTime) = if (wholeHours) "%02d".format(time.hour) else TIME.format(time)
-        val end = if (from.toLocalDate() == to.toLocalDate()) clockTime(to) else "${DAY.format(to)} ${clockTime(to)}"
-        return "${DAY.format(from)} ${clockTime(from)}–$end"
+        val sameDay = from.toLocalDate() == to.toLocalDate()
+        val end = if (sameDay) clockTime(to) else "${dayName(to, lang)} ${clockTime(to)}"
+        return "${dayName(from, lang)} ${clockTime(from)}–$end"
     }
 }

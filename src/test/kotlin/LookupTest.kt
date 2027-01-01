@@ -1,0 +1,156 @@
+package me.centralhardware.airportweatherbot
+
+import kotlinx.coroutines.runBlocking
+import java.time.Clock
+import java.time.Instant
+import java.time.ZoneId
+import java.time.ZoneOffset
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+
+private val airports = Airports.load()
+private val clock = Clock.fixed(Instant.parse("2027-01-01T15:40:00Z"), ZoneOffset.UTC)
+
+private val NO_DATA = HttpReply(204, "")
+
+private fun client(requests: MutableList<String> = mutableListOf(), reply: (String) -> HttpReply) =
+    WeatherClient(clock) { url ->
+        requests += url
+        reply(url)
+    }
+
+class AirportsTest {
+
+    @Test
+    fun iataAndIcaoInAnyCase() {
+        assertEquals("VTBS", airports.find("bkk")?.icao)
+        assertEquals("BKK", airports.find("VtBs")?.airport?.iata)
+        assertEquals(ZoneId.of("Asia/Bangkok"), airports.find("BKK")?.airport?.zone)
+    }
+
+    @Test
+    fun unknownIcaoIsStillTried() {
+        val station = airports.find("zzzz")
+
+        assertEquals("ZZZZ", station?.icao)
+        assertNull(station?.airport)
+    }
+
+    @Test
+    fun notACode() {
+        assertNull(airports.find("hello"))
+        assertNull(airports.find("12"))
+        assertNull(airports.find("a&b"))
+    }
+}
+
+class ReportTimeTest {
+
+    private fun resolve(day: Int, hour: Int, reference: String) =
+        resolveReportTime(day, hour, 0, Instant.parse(reference)).toString()
+
+    @Test
+    fun monthAndYearBoundaries() {
+        assertEquals("2026-12-31T23:00:00Z", resolve(31, 23, "2027-01-01T00:20:00Z"))
+        assertEquals("2027-01-01T00:00:00Z", resolve(1, 0, "2026-12-31T23:00:00Z"))
+        assertEquals("2027-01-01T00:00:00Z", resolve(31, 24, "2026-12-31T20:00:00Z"))
+        assertEquals("2027-02-28T12:00:00Z", resolve(28, 12, "2027-03-01T00:00:00Z"))
+    }
+}
+
+class WeatherClientTest {
+
+    private fun ok(body: String) = HttpReply(200, body)
+
+    @Test
+    fun readsObservationAndForecast() = runBlocking {
+        val report = client {
+            ok("""[{"rawOb":"METAR VTBS","rawTaf":"TAF VTBS","fltCat":"VFR","obsTime":1798817400,"name":"Bangkok"}]""")
+        }.report("VTBS")
+
+        assertEquals(
+            WeatherReport("METAR VTBS", "TAF VTBS", "VFR", Instant.parse("2027-01-01T15:30:00Z"), "Bangkok"),
+            report,
+        )
+    }
+
+    @Test
+    fun missingForecast() = runBlocking {
+        val report = client { ok("""[{"rawOb":"METAR VTBS","rawTaf":null}]""") }.report("VTBS")
+
+        assertNull(report?.taf)
+    }
+
+    @Test
+    fun noDataInAnyShape() = runBlocking {
+        for (empty in listOf(NO_DATA, ok(""), ok("[]"))) {
+            assertNull(client { empty }.report("ZZZZ"))
+        }
+    }
+
+    @Test
+    fun forecastWithoutObservation() = runBlocking {
+        val report = client { url -> if ("/taf?" in url) ok("""[{"rawTAF":"TAF XXXX"}]""") else NO_DATA }.report("XXXX")
+
+        assertEquals("TAF XXXX", report?.taf)
+        assertNull(report?.metar)
+    }
+
+    @Test
+    fun serviceFailures(): Unit = runBlocking {
+        assertFailsWith<WeatherUnavailableException> { client { HttpReply(500, "") }.report("VTBS") }
+        assertFailsWith<WeatherUnavailableException> { client { ok("<html>") }.report("VTBS") }
+        assertFailsWith<WeatherUnavailableException> { client { throw java.io.IOException("timeout") }.report("VTBS") }
+    }
+
+    @Test
+    fun repeatedRequestsAreCached() = runBlocking {
+        val requests = mutableListOf<String>()
+        val client = client(requests) { ok("""[{"rawOb":"METAR VTBS"}]""") }
+
+        client.report("VTBS")
+        client.report("VTBS")
+
+        assertEquals(1, requests.size)
+    }
+}
+
+class BotServiceTest {
+
+    private fun service(reply: HttpReply) = BotService(airports, client { reply }, Formatter(clock))
+
+    private val report = HttpReply(200, """[{"rawOb":"METAR VTBS 011530Z 00000KT CAVOK 25/20 Q1010"}]""")
+
+    @Test
+    fun callbackDataRoundTrip() {
+        val callback = Callback(raw = true, ReportKind.FULL, "VTBS")
+
+        assertEquals("raw:f:VTBS", callback.encode())
+        assertEquals(callback, Callback.decode(callback.encode()))
+        assertNull(Callback.decode("3f1c2a9e-old-button"))
+    }
+
+    @Test
+    fun rawView() = runBlocking {
+        val answer = service(report).answer("bkk", ReportKind.METAR, raw = true)
+
+        assertEquals(
+            "<b>Bangkok Suvarnabhumi</b> · VTBS / BKK\n<pre>METAR VTBS 011530Z 00000KT CAVOK 25/20 Q1010</pre>",
+            answer.text,
+        )
+    }
+
+    @Test
+    fun problemsAreExplained(): Unit = runBlocking {
+        assertContains(service(report).answer("123", ReportKind.FULL).text, "Unknown airport code")
+        assertContains(service(NO_DATA).answer("ZZZZ", ReportKind.FULL).text, "Unknown airport code ZZZZ")
+        assertContains(service(NO_DATA).answer("BKK", ReportKind.FULL).text, "No weather report is available")
+        assertContains(service(report).answer("BKK", ReportKind.TAF).text, "No forecast (TAF)")
+        assertContains(service(HttpReply(503, "")).answer("BKK", ReportKind.FULL).text, "unavailable")
+        assertIs<Answer.Report>(service(report).answer("BKK", ReportKind.FULL))
+    }
+}

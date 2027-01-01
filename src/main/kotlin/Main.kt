@@ -1,14 +1,20 @@
-import dev.inmo.tgbotapi.AppConfig
+package me.centralhardware.airportweatherbot
+
+import dev.inmo.kslog.common.KSLog
+import dev.inmo.kslog.common.error
+import dev.inmo.tgbotapi.bot.exceptions.MessageIsNotModifiedException
 import dev.inmo.tgbotapi.extensions.api.answers.answer
 import dev.inmo.tgbotapi.extensions.api.answers.answerCallbackQuery
 import dev.inmo.tgbotapi.extensions.api.bot.setMyCommands
+import dev.inmo.tgbotapi.extensions.api.edit.text.editMessageText
 import dev.inmo.tgbotapi.extensions.api.send.sendTextMessage
-import dev.inmo.tgbotapi.extensions.api.send.withAction
+import dev.inmo.tgbotapi.extensions.api.send.withTypingAction
+import dev.inmo.tgbotapi.extensions.behaviour_builder.filters.CommonMessageFilterExcludeCommand
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onAnyInlineQuery
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onCommand
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onCommandWithArgs
 import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onDataCallbackQuery
-import dev.inmo.tgbotapi.extensions.utils.extensions.raw.from
+import dev.inmo.tgbotapi.extensions.behaviour_builder.triggers_handling.onText
 import dev.inmo.tgbotapi.extensions.utils.types.buttons.dataButton
 import dev.inmo.tgbotapi.extensions.utils.types.buttons.inlineKeyboard
 import dev.inmo.tgbotapi.longPolling
@@ -16,150 +22,153 @@ import dev.inmo.tgbotapi.types.BotCommand
 import dev.inmo.tgbotapi.types.InlineQueries.InlineQueryResult.InlineQueryResultArticle
 import dev.inmo.tgbotapi.types.InlineQueries.InputMessageContent.InputTextMessageContent
 import dev.inmo.tgbotapi.types.InlineQueryId
-import dev.inmo.tgbotapi.types.actions.TypingAction
-import dev.inmo.tgbotapi.types.chat.User
+import dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup
+import dev.inmo.tgbotapi.types.chat.PrivateChat
+import dev.inmo.tgbotapi.types.message.HTMLParseMode
+import dev.inmo.tgbotapi.types.queries.callback.InlineMessageIdDataCallbackQuery
+import dev.inmo.tgbotapi.types.queries.callback.MessageDataCallbackQuery
 import dev.inmo.tgbotapi.utils.row
-import io.github.crackthecodeabhi.kreds.args.LeftRightOption
-import io.github.crackthecodeabhi.kreds.args.SetOption
-import io.github.crackthecodeabhi.kreds.connection.Endpoint
-import io.github.crackthecodeabhi.kreds.connection.newClient
-import java.util.*
-import kotlinx.coroutines.async
-import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.CancellationException
 
-val redisClient = newClient(Endpoint.from(System.getenv("REDIS_URL")))
+private val HELP = """
+    Send me an airport code (IATA like BKK or ICAO like VTBS) and I will decode its weather report and forecast.
+
+    /metar BKK (or /m) - current observation
+    /taf BKK (or /t) - forecast
+
+    I also work inline: type my username and a code in any chat.
+""".trimIndent()
+
+private fun keyboard(report: Answer.Report): InlineKeyboardMarkup = inlineKeyboard {
+    row {
+        val toggle = Callback(!report.raw, report.kind, report.icao)
+        dataButton(if (report.raw) "Decoded" else "Raw", toggle.encode())
+        dataButton("Refresh", Callback(report.raw, report.kind, report.icao).encode())
+    }
+}
+
+private val Answer.markup: InlineKeyboardMarkup?
+    get() = (this as? Answer.Report)?.let(::keyboard)
+
+/** Keeps an unexpected failure in one handler from going unnoticed or killing the bot. */
+private suspend fun guarded(block: suspend () -> Unit) {
+    try {
+        block()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        KSLog.error("handler failed", e)
+    }
+}
 
 suspend fun main() {
-    AppConfig.init("MetarBot")
-    longPolling {
-            setMyCommands(
-                BotCommand("metar", "Get metar. Usage: /w <icao>"),
-                BotCommand("taf", "Get taf. Usage: /taf <icao>"),
-                BotCommand("r", "repeat last command"),
-            )
-            onCommandWithArgs(Regex("metar|m")) { message, args ->
-                withAction(message.chat.id, TypingAction) {
-                    IcaoStorage.get(args.first().lowercase())
-                        .fold(
-                            { error -> sendTextMessage(message.chat, error) },
-                            { value ->
-                                val metar = Formatter.getMetar(value)
-                                pushCommand(message.from!!, "m", value)
-                                sendTextMessage(
-                                    message.chat,
-                                    metar.first,
-                                    replyMarkup =
-                                        inlineKeyboard {
-                                            row {
-                                                dataButton(
-                                                    "raw message",
-                                                    saveRawMessage(metar.second),
-                                                )
-                                            }
-                                        },
-                                )
-                            },
-                        )
-                }
-            }
-            onCommandWithArgs(Regex("taf|t")) { message, args ->
-                withAction(message.chat.id, TypingAction) {
-                    IcaoStorage.get(args.first().lowercase())
-                        .fold(
-                            { error -> sendTextMessage(message.chat, error) },
-                            { value ->
-                                val taf = Formatter.getTaf(value)
-                                pushCommand(message.from!!, "t", value)
-                                sendTextMessage(
-                                    message.chat,
-                                    taf.first,
-                                    replyMarkup =
-                                        inlineKeyboard {
-                                            row {
-                                                dataButton(
-                                                    "raw message",
-                                                    saveRawMessage(taf.second),
-                                                )
-                                            }
-                                        },
-                                )
-                            },
-                        )
-                }
-            }
-            onCommand("r") {
-                withAction(it.chat.id, TypingAction) {
-                    val key = "${it.from!!.id.chatId}@history"
-                    val command =
-                        redisClient.lmove(key, key, LeftRightOption.LEFT, LeftRightOption.LEFT)!!
-                    val type = command.split(" ")[0]
-                    val icao = command.split(" ")[1].asIcao()
+    val service = BotService(Airports.load(), WeatherClient(), Formatter())
 
-                    if (icao == null) {
-                        sendTextMessage(it.chat, "Что то пошло не так")
-                        return@withAction
-                    }
+    longPolling("airportWeatherBot") {
+        setMyCommands(
+            BotCommand("metar", "Current weather at an airport: /metar BKK"),
+            BotCommand("taf", "Forecast for an airport: /taf BKK"),
+            BotCommand("help", "How to use the bot"),
+        )
 
-                    val res =
-                        when (type) {
-                            "m" -> Formatter.getMetar(icao)
-                            "t" -> Formatter.getTaf(icao)
-                            else -> throw IllegalArgumentException()
-                        }
-                    sendTextMessage(
-                        it.chat,
-                        res.first,
-                        replyMarkup =
-                            inlineKeyboard {
-                                row { dataButton("raw message", saveRawMessage(res.second)) }
-                            },
-                    )
-                }
-            }
-            onAnyInlineQuery {
-                IcaoStorage.get(it.query.lowercase()).map { value ->
-                    val res =
-                        awaitAll(
-                            async { Formatter.getMetar(value).first },
-                            async { Formatter.getTaf(value).first },
-                        )
-                    answer(
-                        it,
-                        listOf(
-                            InlineQueryResultArticle(
-                                InlineQueryId(it.query + "metar"),
-                                "metar",
-                                InputTextMessageContent(res[0]),
-                            ),
-                            InlineQueryResultArticle(
-                                InlineQueryId(it.query + "taf"),
-                                "taf",
-                                InputTextMessageContent(res[1]),
-                            ),
-                        ),
-                        cachedTime = 0,
-                    )
-                }
-            }
-            onDataCallbackQuery {
-                answerCallbackQuery(
-                    it,
-                    redisClient.get("raw_messages_${it.data}"),
-                    showAlert = true,
-                )
+        listOf("start", "help").forEach { command ->
+            onCommand(command, requireOnlyCommandInMessage = false) { message ->
+                guarded { sendTextMessage(message.chat, HELP) }
             }
         }
-        .second
-        .join()
-}
 
-suspend fun pushCommand(from: User, command: String, icao: Icao) {
-    redisClient.lpush("${from.id.chatId}@history", "$command $icao")
-    redisClient.ltrim("${from.id.chatId}@history", 0, 6)
-}
+        listOf(Regex("metar|m") to ReportKind.METAR, Regex("taf|t") to ReportKind.TAF).forEach { (command, kind) ->
+            onCommandWithArgs(command) { message, args ->
+                guarded {
+                    val code = args.firstOrNull { it.isNotBlank() }
+                    if (code == null) {
+                        val name = kind.name.lowercase()
+                        sendTextMessage(message.chat, "Add an airport code, for example /$name BKK.")
+                    } else {
+                        withTypingAction(message.chat) {
+                            val answer = service.answer(code, kind)
+                            sendTextMessage(message.chat, answer.text, parseMode = HTMLParseMode, replyMarkup = answer.markup)
+                        }
+                    }
+                }
+            }
+        }
 
-suspend fun saveRawMessage(raw: String): String {
-    val id = UUID.randomUUID().toString()
-    redisClient.set("raw_messages_$id", raw, SetOption.Builder().exSeconds(604800u).build())
-    return id
+        // Plain codes are answered in private chats only, so that groups are left alone.
+        onText(initialFilter = CommonMessageFilterExcludeCommand()) { message ->
+            guarded {
+                if (message.chat !is PrivateChat) return@guarded
+                val text = message.content.text.trim()
+                when {
+                    Airports.looksLikeCode(text) -> withTypingAction(message.chat) {
+                        val answer = service.answer(text, ReportKind.FULL)
+                        sendTextMessage(message.chat, answer.text, parseMode = HTMLParseMode, replyMarkup = answer.markup)
+                    }
+                    // Multi-line texts are most likely reports shared back through inline mode.
+                    '\n' !in text -> sendTextMessage(message.chat, HELP)
+                }
+            }
+        }
+
+        onAnyInlineQuery { query ->
+            guarded {
+                val code = query.query.trim()
+                if (!Airports.looksLikeCode(code)) {
+                    answer(query, emptyList(), cachedTime = 0)
+                    return@guarded
+                }
+                val answers = ReportKind.entries.map { it to service.answer(code, it) }
+                val reports = answers.filter { it.second is Answer.Report }
+                // With nothing to show, a single article explains why.
+                val results = reports.ifEmpty { answers.takeLast(1) }.map { (kind, answer) ->
+                    InlineQueryResultArticle(
+                        InlineQueryId("${kind.code}:${code.uppercase()}"),
+                        if (answer is Answer.Report) "${kind.title} ${answer.icao}" else "No report for ${code.uppercase()}",
+                        InputTextMessageContent(answer.text, HTMLParseMode),
+                        replyMarkup = answer.markup,
+                    )
+                }
+                answer(query, results, cachedTime = 60)
+            }
+        }
+
+        onDataCallbackQuery { query ->
+            var note: String? = null
+            try {
+                val callback = Callback.decode(query.data)
+                if (callback == null) {
+                    note = "This button no longer works, send the airport code again."
+                } else {
+                    when (val answer = service.answer(callback.icao, callback.kind, callback.raw)) {
+                        // Keep the report that is already on screen.
+                        is Answer.Problem -> note = answer.text
+                        is Answer.Report -> when (query) {
+                            is MessageDataCallbackQuery -> editMessageText(
+                                query.message.chat.id,
+                                query.message.messageId,
+                                answer.text,
+                                parseMode = HTMLParseMode,
+                                replyMarkup = keyboard(answer),
+                            )
+                            is InlineMessageIdDataCallbackQuery -> editMessageText(
+                                query.inlineMessageId,
+                                answer.text,
+                                parseMode = HTMLParseMode,
+                                replyMarkup = keyboard(answer),
+                            )
+                            else -> note = "This message cannot be updated."
+                        }
+                    }
+                }
+            } catch (e: MessageIsNotModifiedException) {
+                note = "Already up to date."
+            } catch (e: CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                KSLog.error("callback ${query.data} failed", e)
+                note = "Something went wrong, please try again."
+            }
+            guarded { answerCallbackQuery(query, note) }
+        }
+    }.second.join()
 }

@@ -30,7 +30,8 @@ import kotlin.math.roundToInt
 
 private const val HPA_PER_INCH = 33.8639
 private const val MMHG_PER_HPA = 0.750062
-private const val MESSAGE_LIMIT = 4096
+/** Telegram allows 4096 characters; the rest is left for the auto-update note. */
+private const val MESSAGE_LIMIT = 4000
 private val STALE_AFTER: Duration = Duration.ofHours(2)
 private val TIME = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 
@@ -71,6 +72,14 @@ class Formatter(private val clock: Clock = Clock.systemUTC()) {
             else -> "⚪ "
         }
         return if (name == null) "$dot<b>${escapeHtml(codes)}</b>" else "$dot<b>${escapeHtml(name)}</b> · $codes"
+    }
+
+    /** Tells until when a sent report is kept current. */
+    fun updateNote(station: Station?, until: Instant, lang: Lang): String {
+        val zone = station?.airport?.zone
+        val time = moment(until.atZone(zone ?: ZoneOffset.UTC), lang)
+        val suffix = if (zone == null) "UTC" else lang.pick("local", "местного времени")
+        return "🔄 " + lang.pick("Updates automatically until $time $suffix", "Обновляется автоматически до $time $suffix")
     }
 
     fun observation(station: Station, report: WeatherReport, lang: Lang = Lang.EN): List<String> {

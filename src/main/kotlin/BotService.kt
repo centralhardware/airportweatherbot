@@ -2,6 +2,7 @@ package me.centralhardware.airportweatherbot
 
 import dev.inmo.kslog.common.KSLog
 import dev.inmo.kslog.common.warning
+import java.time.Instant
 
 enum class ReportKind(val code: String) {
     METAR("m"),
@@ -106,6 +107,9 @@ class BotService(
         val text = if (raw) rawView(station, report, kind) else decodedView(station, report, kind, lang)
         return Answer.Report(text, station.icao, kind, raw, lang)
     }
+
+    fun updateNote(report: Answer.Report, until: Instant): String =
+        formatter.updateNote(airports.find(report.icao), until, report.lang)
 
     private fun decodedView(station: Station, report: WeatherReport, kind: ReportKind, lang: Lang): String {
         val lines = mutableListOf(formatter.title(station, report, withCategory = kind.wantsMetar))

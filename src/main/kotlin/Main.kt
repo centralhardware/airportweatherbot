@@ -4,7 +4,10 @@ package me.centralhardware.airportweatherbot
 
 import dev.inmo.kslog.common.KSLog
 import dev.inmo.kslog.common.error
+import dev.inmo.tgbotapi.bot.TelegramBot
+import dev.inmo.tgbotapi.bot.exceptions.ApiException
 import dev.inmo.tgbotapi.bot.exceptions.MessageIsNotModifiedException
+import dev.inmo.tgbotapi.bot.exceptions.MessageToEditNotFoundException
 import dev.inmo.tgbotapi.extensions.api.answers.answer
 import dev.inmo.tgbotapi.extensions.api.answers.answerCallbackQuery
 import dev.inmo.tgbotapi.extensions.api.bot.setMyCommands
@@ -24,8 +27,11 @@ import dev.inmo.tgbotapi.longPolling
 import dev.inmo.tgbotapi.types.BotCommand
 import dev.inmo.tgbotapi.types.InlineQueries.InlineQueryResult.InlineQueryResultArticle
 import dev.inmo.tgbotapi.types.InlineQueries.InputMessageContent.InputTextMessageContent
+import dev.inmo.tgbotapi.types.IdChatIdentifier
 import dev.inmo.tgbotapi.types.InlineQueryId
+import dev.inmo.tgbotapi.types.MessageId
 import dev.inmo.tgbotapi.types.buttons.InlineKeyboardMarkup
+import dev.inmo.tgbotapi.types.chat.Chat
 import dev.inmo.tgbotapi.types.chat.CommonUser
 import dev.inmo.tgbotapi.types.chat.PrivateChat
 import dev.inmo.tgbotapi.types.chat.User
@@ -35,6 +41,7 @@ import dev.inmo.tgbotapi.types.queries.callback.MessageDataCallbackQuery
 import dev.inmo.tgbotapi.utils.RiskFeature
 import dev.inmo.tgbotapi.utils.row
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.launch
 
 private fun help(lang: Lang): String = lang.pick(
     """
@@ -43,6 +50,8 @@ private fun help(lang: Lang): String = lang.pick(
     /metar BKK (or /m) - current observation
     /taf BKK (or /t) - forecast
 
+    Reports update themselves for 24 hours when new data comes out.
+
     I also work inline: type my username and a code in any chat.
     """,
     """
@@ -50,6 +59,8 @@ private fun help(lang: Lang): String = lang.pick(
 
     /metar BKK (или /m) - погода сейчас
     /taf BKK (или /t) - прогноз
+
+    Сводки обновляются сами в течение 24 часов, когда выходят новые данные.
 
     Работаю и во встроенном режиме: напишите в любом чате моё имя и код.
     """,
@@ -80,10 +91,43 @@ private suspend fun guarded(block: suspend () -> Unit) {
     }
 }
 
+private suspend fun TelegramBot.sendAnswer(
+    chat: Chat,
+    answer: Answer,
+    updater: AutoUpdater<IdChatIdentifier, MessageId>,
+) {
+    when (answer) {
+        is Answer.Problem -> sendTextMessage(chat, answer.text, parseMode = HTMLParseMode)
+        is Answer.Report -> {
+            val live = updater.prepare(answer)
+            val sent = sendTextMessage(chat, live.text, parseMode = HTMLParseMode, replyMarkup = keyboard(answer))
+            updater.track(sent.chat.id, sent.messageId, live)
+        }
+    }
+}
+
+private suspend fun TelegramBot.editReport(chat: IdChatIdentifier, message: MessageId, report: LiveReport): EditResult =
+    try {
+        editMessageText(chat, message, report.text, parseMode = HTMLParseMode, replyMarkup = keyboard(report.answer))
+        EditResult.DONE
+    } catch (e: MessageIsNotModifiedException) {
+        EditResult.DONE
+    } catch (e: MessageToEditNotFoundException) {
+        EditResult.GONE
+    } catch (e: ApiException) {
+        // 400 and 403: the message can no longer be edited, or the bot was blocked or removed from the chat.
+        if (e.httpResponseCode == 400 || e.httpResponseCode == 403) EditResult.GONE else throw e
+    }
+
 suspend fun main() {
     val service = BotService(Airports.load(), WeatherClient(), Formatter())
 
     longPolling("airportWeatherBot") {
+        val updater = AutoUpdater<IdChatIdentifier, MessageId>(service) { chat, message, report ->
+            editReport(chat, message, report)
+        }
+        launch { updater.run() }
+
         setMyCommands(
             BotCommand("metar", "Current weather at an airport: /metar BKK"),
             BotCommand("taf", "Forecast for an airport: /taf BKK"),
@@ -118,8 +162,7 @@ suspend fun main() {
                         )
                     } else {
                         withTypingAction(message.chat) {
-                            val answer = service.answer(code, kind, lang)
-                            sendTextMessage(message.chat, answer.text, parseMode = HTMLParseMode, replyMarkup = answer.markup)
+                            sendAnswer(message.chat, service.answer(code, kind, lang), updater)
                         }
                     }
                 }
@@ -134,8 +177,7 @@ suspend fun main() {
                 val lang = languageOf(message.from)
                 when {
                     Airports.looksLikeCode(text) -> withTypingAction(message.chat) {
-                        val answer = service.answer(text, ReportKind.FULL, lang)
-                        sendTextMessage(message.chat, answer.text, parseMode = HTMLParseMode, replyMarkup = answer.markup)
+                        sendAnswer(message.chat, service.answer(text, ReportKind.FULL, lang), updater)
                     }
                     // Multi-line texts are most likely reports shared back through inline mode.
                     '\n' !in text -> sendTextMessage(message.chat, help(lang))
@@ -183,13 +225,18 @@ suspend fun main() {
                         // Keep the report that is already on screen.
                         is Answer.Problem -> note = answer.text
                         is Answer.Report -> when (query) {
-                            is MessageDataCallbackQuery -> editMessageText(
-                                query.message.chat.id,
-                                query.message.messageId,
-                                answer.text,
-                                parseMode = HTMLParseMode,
-                                replyMarkup = keyboard(answer),
-                            )
+                            is MessageDataCallbackQuery -> {
+                                val live = updater.prepare(answer)
+                                // Tracked first, so that a message with nothing new to show is still picked up.
+                                updater.track(query.message.chat.id, query.message.messageId, live)
+                                editMessageText(
+                                    query.message.chat.id,
+                                    query.message.messageId,
+                                    live.text,
+                                    parseMode = HTMLParseMode,
+                                    replyMarkup = keyboard(answer),
+                                )
+                            }
                             is InlineMessageIdDataCallbackQuery -> editMessageText(
                                 query.inlineMessageId,
                                 answer.text,

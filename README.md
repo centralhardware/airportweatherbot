@@ -18,6 +18,10 @@ Inline mode works in any chat: `@AirportWeatherBot <code>` offers the observatio
 
 The buttons under a report switch between the decoded and the raw text, and refresh it.
 
+Sent reports update themselves for 24 hours when a newer METAR or TAF is published (checked every 5 minutes). Only the
+latest message per chat, airport and kind of report is updated, and messages sent through inline mode are not. The list is
+kept in memory: after a restart, pressing a button under a message resumes its updates.
+
 The bot answers in Russian to users whose Telegram language is Russian, and in English to everyone else.
 
 Times are shown in the airport's local time. Airports missing from the bundled list are still looked up by ICAO code,
